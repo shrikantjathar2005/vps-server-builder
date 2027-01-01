@@ -2,7 +2,7 @@
 
 **Infrastructure automation for Linux mail servers**
 
-[![View Application](https://img.shields.io/badge/View%20Application-2563eb?style=for-the-badge)](#application-preview)
+[![View Application](https://img.shields.io/badge/View%20Application-2563eb?style=for-the-badge)](https://shrikantjathar2005.github.io/vps-server-builder/)
 
 VPS Server Builder uses FastAPI and SSH to provision mail infrastructure. Its dashboard guides operators through server setup, DNS configuration, and mailbox management for multi-domain deployments.
 
@@ -12,7 +12,7 @@ VPS Server Builder uses FastAPI and SSH to provision mail infrastructure. Its da
 
 ## Application preview
 
-The dashboard below uses the sample inventory included in this repository. [Run the app locally](#local-demo) to try the interactive version.
+The public demo lets you explore the dashboard, inventory sheets, and setup screens with sample data. [Run the app locally](#local-demo) to connect to a server and use provisioning.
 
 ![VPS Server Builder dashboard showing sample server, domain, and mailbox counts](docs/dashboard.png)
 
