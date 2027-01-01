@@ -1,0 +1,10 @@
+127.0.0.1
+::1
+localhost
+{{ server_defaults.default_hostname }}
+{% for ip in ips %}
+{{ ip.ip }}
+{% endfor %}
+{% for d in domains %}
+{{ d.domain }}
+{% endfor %}

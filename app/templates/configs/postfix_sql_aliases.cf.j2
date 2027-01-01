@@ -1,0 +1,5 @@
+user = {{ server_defaults.db_user }}
+password = {{ server_defaults.db_password }}
+hosts = 127.0.0.1
+dbname = {{ server_defaults.db_name }}
+query = SELECT destination FROM aliases WHERE source='%s'

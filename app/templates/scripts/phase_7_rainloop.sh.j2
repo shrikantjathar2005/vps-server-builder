@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# Phase 7: Webmail Installation (Apache + Rainloop / SnappyMail) [Optional]
+# ==============================================================================
+set -euo pipefail
+
+{% if server_defaults.enable_rainloop %}
+echo "[INFO] === Phase 7: Installing Apache & Webmail Client ==="
+
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -y
+apt-get install -y apache2 php php-cli php-common php-curl php-gd php-mbstring php-mysql php-xml php-zip php-bcmath php-intl unzip
+
+mkdir -p /var/www/html/webmail
+cd /var/www/html/webmail
+
+if [ ! -f "index.php" ]; then
+    echo "[INFO] Attempting to download Webmail package..."
+    # Try Rainloop first, fallback to SnappyMail Community Edition
+    if curl -sL --connect-timeout 10 https://www.rainloop.net/repository/webmail/rainloop-latest.zip -o webmail.zip && [ -s webmail.zip ]; then
+        echo "[INFO] Rainloop package downloaded."
+        unzip -q -o webmail.zip
+        rm -f webmail.zip
+    elif curl -sL --connect-timeout 10 https://github.com/the-djmaze/snappymail/releases/latest/download/snappymail-latest.zip -o webmail.zip && [ -s webmail.zip ]; then
+        echo "[INFO] Downloaded SnappyMail (Active Modern Rainloop Fork)."
+        unzip -q -o webmail.zip
+        rm -f webmail.zip
+    else
+        echo "[WARN] Direct webmail zip download failed. Creating basic webmail placeholder index.php..."
+        cat > index.php <<'EOF'
+<?php
+echo "<h1>Webmail Ready</h1><p>Upload Rainloop or SnappyMail to /var/www/html/webmail/</p>";
+?>
+EOF
+    fi
+fi
+
+mkdir -p /var/www/html/webmail/data/_data_/_default_/domains 2>/dev/null || true
+
+# Provision Rainloop domain configs for IMAP / SMTP HELO bindings
+{% for d in domains %}
+{% set helo_host = d.assigned_helo or (ip_to_helo[d.assigned_ip] if ip_to_helo is defined and d.assigned_ip in ip_to_helo else server_defaults.default_hostname) %}
+cat > "/var/www/html/webmail/data/_data_/_default_/domains/{{ d.domain }}.ini" << 'EOF_INI_{{ loop.index }}'
+imap_host = "{{ helo_host }}"
+imap_port = 993
+imap_secure = "SSL"
+imap_short_login = Off
+sieve_use = Off
+sieve_allow_raw = Off
+sieve_host = ""
+sieve_port = 4190
+sieve_secure = "None"
+smtp_host = "{{ helo_host }}"
+smtp_port = 587
+smtp_secure = "TLS"
+smtp_short_login = Off
+smtp_auth = On
+smtp_php_mail = Off
+white_list = ""
+EOF_INI_{{ loop.index }}
+{% endfor %}
+
+cat > "/var/www/html/webmail/data/_data_/_default_/domains/default.ini" << 'EOF_DEF'
+imap_host = "{{ server_defaults.default_hostname }}"
+imap_port = 993
+imap_secure = "SSL"
+imap_short_login = Off
+sieve_use = Off
+sieve_allow_raw = Off
+sieve_host = ""
+sieve_port = 4190
+sieve_secure = "None"
+smtp_host = "{{ server_defaults.default_hostname }}"
+smtp_port = 587
+smtp_secure = "TLS"
+smtp_short_login = Off
+smtp_auth = On
+smtp_php_mail = Off
+white_list = ""
+EOF_DEF
+
+chown -R www-data:www-data /var/www/html/webmail
+find /var/www/html/webmail -type d -exec chmod 755 {} \;
+[ -f /var/www/html/webmail/data/_data_/_default_/configs/application.ini ] && sed -i 's/^csrf_protection = On/csrf_protection = Off/' /var/www/html/webmail/data/_data_/_default_/configs/application.ini || true
+[ -d /var/www/html/webmail/data ] && chmod -R 750 /var/www/html/webmail/data || true
+
+# Configure Apache & Firewall (Port 80 for ACME challenge, Port 443 for later)
+a2enmod rewrite headers 2>/dev/null || true
+firewall-cmd --permanent --add-port=80/tcp 2>/dev/null || true
+firewall-cmd --permanent --add-port=443/tcp 2>/dev/null || true
+firewall-cmd --permanent --add-service=http 2>/dev/null || true
+firewall-cmd --permanent --add-service=https 2>/dev/null || true
+firewall-cmd --reload 2>/dev/null || true
+ufw allow 80/tcp 2>/dev/null || true
+ufw allow 443/tcp 2>/dev/null || true
+
+# Note: default-ssl.conf is generated in Phase 8 after Certbot creates certificates.
+systemctl enable apache2
+systemctl restart apache2
+
+echo "[INFO] Webmail installed at https://{{ server_defaults.webmail_hostname }}/webmail/"
+echo "[INFO] Admin panel at https://{{ server_defaults.webmail_hostname }}/webmail/?admin"
+echo "[WARN] IMPORTANT SECURITY NOTICE: Change the default webmail admin password immediately!"
+echo "[SUCCESS] Phase 7 completed successfully."
+
+{% else %}
+echo "[INFO] === Phase 7: Webmail Installation Skipped (disabled in settings) ==="
+{% endif %}

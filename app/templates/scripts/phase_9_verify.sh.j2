@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# Phase 9: Service Restarts & Comprehensive Post-Build Verification
+# ==============================================================================
+set -euo pipefail
+
+echo "[INFO] === Phase 9: Service Restarts & Post-Build Verification ==="
+
+# 1. Restart all services
+echo "[INFO] Restarting mail services..."
+systemctl restart opendkim || true
+systemctl restart mariadb || true
+systemctl restart dovecot || true
+systemctl restart postfix || true
+{% if server_defaults.enable_rainloop %}
+systemctl restart apache2 || true
+{% endif %}
+
+echo ""
+echo "=================================================================="
+echo "                   VERIFICATION & HEALTH CHECKS                   "
+echo "=================================================================="
+
+# 2. Check service active states
+echo "[CHECK 1] Service Statuses:"
+for s in opendkim postfix dovecot mariadb {% if server_defaults.enable_rainloop %}apache2{% endif %}; do
+    if systemctl is-active --quiet "$s"; then
+        echo "  [OK] $s is running"
+    else
+        echo "  [FAIL] $s is NOT running"
+    fi
+done
+
+# 3. Check listening network ports
+echo ""
+echo "[CHECK 2] Listening Ports:"
+if command -v netstat >/dev/null 2>&1; then
+    netstat -tulpn | grep -E ':(25|80|110|143|465|587|993|995|8891)\b' || true
+elif command -v ss >/dev/null 2>&1; then
+    ss -tulpn | grep -E ':(25|80|110|143|465|587|993|995|8891)\b' || true
+fi
+
+# 4. Check Postfix SQL & Transport Maps
+echo ""
+echo "[CHECK 3] Postfix Map Lookups:"
+{% if domains %}
+echo -n "  Testing sender_transport: "
+postmap -q '@{{ domains[0].domain }}' hash:/etc/postfix/sender_transport || echo "FAIL"
+
+echo -n "  Testing SQL virtual_domains: "
+postmap -q '{{ domains[0].domain }}' mysql:/etc/postfix/sql/virtual_domains.cf || echo "FAIL"
+{% endif %}
+
+# 5. Check TLS Certificate Handshakes
+echo ""
+echo "[CHECK 4] SSL / STARTTLS Handshake Tests:"
+echo "QUIT" | openssl s_client -starttls smtp -connect 127.0.0.1:587 -servername "{{ server_defaults.default_hostname }}" 2>/dev/null | grep -E 'Verify return code|Protocol|Cipher' || true
+
+{% if server_defaults.enable_rainloop %}
+echo "WEBMAIL"
+DNS_PASS="FAIL"
+RESOLVED_IP=$(dig +short @8.8.8.8 "{{ server_defaults.webmail_hostname }}" A | tail -n 1)
+ACTUAL_IP="{{ ips[0].ip }}"
+if [ "$RESOLVED_IP" == "$ACTUAL_IP" ]; then
+    DNS_PASS="PASS"
+fi
+echo "DNS: $DNS_PASS"
+
+HTTPS_PASS="FAIL"
+if nc -z 127.0.0.1 443 2>/dev/null || ss -ltn | grep -q ':443'; then
+    HTTPS_PASS="PASS"
+fi
+echo "HTTPS: $HTTPS_PASS"
+
+APACHE_PASS="FAIL"
+if systemctl is-active --quiet apache2; then
+    APACHE_PASS="PASS"
+fi
+echo "APACHE: $APACHE_PASS"
+
+SSL_PASS="FAIL"
+if [ -f "/etc/letsencrypt/live/{{ server_defaults.webmail_hostname }}/fullchain.pem" ]; then
+    SSL_PASS="PASS"
+fi
+echo "SSL: $SSL_PASS"
+
+APP_PASS="FAIL"
+if curl -s -k -I "https://127.0.0.1/webmail/" -H "Host: {{ server_defaults.webmail_hostname }}" | grep -qE "^HTTP/.* (200|301|302)"; then
+    APP_PASS="PASS"
+fi
+echo "APPLICATION: $APP_PASS"
+echo "URL: https://{{ server_defaults.webmail_hostname }}/webmail/"
+
+if [ "$DNS_PASS" == "PASS" ] && [ "$HTTPS_PASS" == "PASS" ] && [ "$APACHE_PASS" == "PASS" ] && [ "$SSL_PASS" == "PASS" ] && [ "$APP_PASS" == "PASS" ]; then
+    echo "STATUS: READY"
+else
+    echo "STATUS: FAILED"
+    echo ""
+    echo "Reason:"
+    if [ "$DNS_PASS" == "FAIL" ]; then
+        echo "Public DNS DOES NOT resolve {{ server_defaults.webmail_hostname }} to $ACTUAL_IP yet. Wait for propagation."
+    elif [ "$HTTPS_PASS" == "FAIL" ] || [ "$APACHE_PASS" == "FAIL" ]; then
+        echo "Apache is not running or not listening on Port 443."
+    else
+        echo "Internal configuration error."
+    fi
+fi
+{% endif %}
+
+echo ""
+echo "[SUCCESS] All verification steps completed."

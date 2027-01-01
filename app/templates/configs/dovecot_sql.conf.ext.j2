@@ -1,0 +1,17 @@
+# Database driver
+driver = mysql
+
+# Database connection details
+connect = host=127.0.0.1 dbname={{ server_defaults.db_name }} user={{ server_defaults.db_user }} password={{ server_defaults.db_password }}
+
+# Default password scheme
+default_pass_scheme = {{ 'PLAIN' if server_defaults.plain_password_scheme else 'SHA512-CRYPT' }}
+
+# Password query for authentication
+password_query = SELECT email AS user, password FROM users WHERE email='%u' AND active=1
+
+# User query for virtual delivery / info
+user_query = SELECT email AS user, {{ server_defaults.vmail_uid }} AS uid, {{ server_defaults.vmail_gid }} AS gid, '/var/vmail/%d/%n' as home, CONCAT('maildir:storage=', quota_mb, 'M') as quota_rule FROM users WHERE email='%u' AND active=1
+
+# Iterate query for doveadm
+iterate_query = SELECT email AS user FROM users WHERE active=1

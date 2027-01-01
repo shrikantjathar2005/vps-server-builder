@@ -1,0 +1,13 @@
+##
+## SSL configuration
+##
+ssl = required
+
+# Default certificates (fallback to default server hostname)
+ssl_cert = </etc/letsencrypt/live/{{ server_defaults.default_hostname }}/fullchain.pem
+ssl_key = </etc/letsencrypt/live/{{ server_defaults.default_hostname }}/privkey.pem
+
+# Modern secure SSL ciphers & protocols
+ssl_min_protocol = TLSv1.2
+ssl_prefer_server_ciphers = yes
+ssl_dh = </usr/share/dovecot/dh.pem

@@ -1,0 +1,5 @@
+# /etc/postfix/tls_server_sni.map
+# SNI mappings for rDNS / HELO hostnames
+{% for ip in ips %}
+{{ ip.helo_hostname }} /etc/letsencrypt/live/{{ ip.helo_hostname }}/postfix.pem
+{% endfor %}

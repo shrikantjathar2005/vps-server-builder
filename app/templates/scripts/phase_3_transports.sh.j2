@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# Phase 3: Outbound Multi-IP Transports & Master Configuration
+# ==============================================================================
+set -euo pipefail
+
+BACKUP_DIR="/root/mailserver_backups/$(date +%Y%m%d_%H%M%S)_phase3"
+mkdir -p "$BACKUP_DIR"
+
+echo "[INFO] === Phase 3: Configuring Outbound Multi-IP Transports ==="
+
+if [ -f /etc/postfix/sender_transport ]; then
+    cp /etc/postfix/sender_transport "$BACKUP_DIR/sender_transport.bak"
+fi
+if [ -f /etc/postfix/master.cf ]; then
+    cp /etc/postfix/master.cf "$BACKUP_DIR/master.cf.bak"
+fi
+
+# 1. Write sender_transport
+cat > /etc/postfix/sender_transport <<'EOF'
+{% for ip_item in ip_transports %}
+# IP {{ ip_item.ip }} (HELO: {{ ip_item.helo }}) -> {{ ip_item.transport_name }}
+{% for dom in ip_item.domains %}
+@{{ dom }} {{ ip_item.transport_name }}:
+{% endfor %}
+
+{% endfor %}
+EOF
+
+postmap /etc/postfix/sender_transport
+chmod 0644 /etc/postfix/sender_transport /etc/postfix/sender_transport.db
+
+# 2. Ensure main.cf has sender_dependent_default_transport_maps
+postconf -e "sender_dependent_default_transport_maps = hash:/etc/postfix/sender_transport"
+
+# 3. Write master.cf with multi-IP transports and submission/smtps
+cat > /etc/postfix/master.cf <<'EOF'
+# Postfix master process configuration
+smtp      inet  n       -       y       -       -       smtpd
+
+# Submission (Port 587)
+submission inet n       -       y       -       -       smtpd
+  -o syslog_name=postfix/submission
+  -o smtpd_tls_security_level=may
+  -o smtpd_sasl_auth_enable=yes
+  -o smtpd_recipient_restrictions=permit_sasl_authenticated,reject
+
+# SMTPS (Port 465)
+smtps     inet  n       -       y       -       -       smtpd
+  -o syslog_name=postfix/smtps
+  -o smtpd_tls_wrappermode=yes
+  -o smtpd_sasl_auth_enable=yes
+  -o smtpd_recipient_restrictions=permit_sasl_authenticated,reject
+
+pickup    unix  n       -       y       60      1       pickup
+cleanup   unix  n       -       y       -       0       cleanup
+qmgr      unix  n       -       n       300     1       qmgr
+tlsmgr    unix  -       -       y       1000?   1       tlsmgr
+rewrite   unix  -       -       y       -       -       trivial-rewrite
+bounce    unix  -       -       y       -       0       bounce
+defer     unix  -       -       y       -       0       bounce
+trace     unix  -       -       y       -       0       bounce
+verify    unix  -       -       y       -       1       verify
+flush     unix  n       -       y       1000?   0       flush
+proxymap  unix  -       -       n       -       -       proxymap
+proxywrite unix -       -       n       -       1       proxymap
+smtp      unix  -       -       y       -       -       smtp
+relay     unix  -       -       y       -       -       smtp
+        -o syslog_name=postfix/$service_name
+showq     unix  n       -       y       -       -       showq
+error     unix  -       -       y       -       -       error
+retry     unix  -       -       y       -       -       error
+discard   unix  -       -       y       -       -       discard
+local     unix  -       n       n       -       -       local
+virtual   unix  -       n       n       -       -       virtual
+lmtp      unix  -       -       y       -       -       lmtp
+anvil     unix  -       -       y       -       1       anvil
+scache    unix  -       -       y       -       1       scache
+postlog   unix-dgram n  -       n       -       1       postlogd
+
+# Outbound transports for each IP
+{% for ip_item in ip_transports %}
+{{ ip_item.transport_name }} unix - - - - - smtp
+  -o smtp_bind_address={{ ip_item.ip }}
+  -o smtp_helo_name={{ ip_item.helo }}
+  -o smtp_tls_security_level=may
+  -o syslog_name=postfix/{{ ip_item.transport_name }}
+{% endfor %}
+EOF
+
+systemctl restart postfix
+
+# Test lookups
+echo "[INFO] Testing sender_transport map lookups..."
+{% if domains %}
+postmap -q '@{{ domains[0].domain }}' hash:/etc/postfix/sender_transport
+{% endif %}
+
+echo "[SUCCESS] Phase 3 completed successfully."

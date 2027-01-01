@@ -1,0 +1,13 @@
+#!/bin/sh
+set -e
+for d in /etc/letsencrypt/live/*; do
+  [ -d "$d" ] || continue
+  if [ -r "$d/privkey.pem" ] && [ -r "$d/fullchain.pem" ]; then
+    cat "$d/privkey.pem" "$d/fullchain.pem" > "$d/postfix.pem"
+    chmod 0640 "$d/postfix.pem"
+    setfacl -m g:postfix:r "$d/postfix.pem" 2>/dev/null || true
+    setfacl -m g:dovecot:r "$d/postfix.pem" 2>/dev/null || true
+  fi
+done
+[ -f /etc/postfix/tls_server_sni.map ] && postmap /etc/postfix/tls_server_sni.map || true
+systemctl reload postfix || systemctl restart postfix || true

@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# Phase 2: Postfix Base Configuration & Milters (Testing Server)
+# ==============================================================================
+set -euo pipefail
+
+BACKUP_DIR="/root/mailserver_backups/$(date +%Y%m%d_%H%M%S)_phase2"
+mkdir -p "$BACKUP_DIR"
+
+echo "[INFO] === Phase 2: Postfix Base Installation & Setup ==="
+
+export DEBIAN_FRONTEND=noninteractive
+
+# Preset debconf for silent postfix installation
+debconf-set-selections <<< "postfix postfix/main_mailer_type select Internet Site"
+debconf-set-selections <<< "postfix postfix/mailname string {{ server_defaults.default_domain }}"
+
+apt-get update -y
+apt-get install -y postfix mailutils
+
+if [ -f /etc/postfix/main.cf ]; then
+    cp /etc/postfix/main.cf "$BACKUP_DIR/main.cf.bak"
+fi
+
+# Ensure self-signed fallback cert exists if letsencrypt not yet run
+mkdir -p /etc/letsencrypt/live/{{ server_defaults.default_hostname }}
+if [ ! -f /etc/letsencrypt/live/{{ server_defaults.default_hostname }}/fullchain.pem ]; then
+    echo "[INFO] Generating temporary self-signed SSL cert for initial Postfix startup..."
+    openssl req -x509 -nodes -days 365 -newkey rsa:2048 \
+        -keyout /etc/letsencrypt/live/{{ server_defaults.default_hostname }}/privkey.pem \
+        -out /etc/letsencrypt/live/{{ server_defaults.default_hostname }}/fullchain.pem \
+        -subj "/CN={{ server_defaults.default_hostname }}" 2>/dev/null || true
+    cat /etc/letsencrypt/live/{{ server_defaults.default_hostname }}/privkey.pem \
+        /etc/letsencrypt/live/{{ server_defaults.default_hostname }}/fullchain.pem \
+        > /etc/letsencrypt/live/{{ server_defaults.default_hostname }}/postfix.pem 2>/dev/null || true
+    chmod 0640 /etc/letsencrypt/live/{{ server_defaults.default_hostname }}/*.pem || true
+fi
+
+# Create dummy SNI map if not exists yet
+touch /etc/postfix/tls_server_sni.map
+postmap /etc/postfix/tls_server_sni.map 2>/dev/null || true
+
+# Write main.cf
+cat > /etc/postfix/main.cf <<'EOF'
+# Postfix main configuration
+myhostname = {{ server_defaults.default_hostname }}
+mydomain = {{ server_defaults.default_domain }}
+myorigin = $mydomain
+inet_interfaces = all
+inet_protocols = ipv4
+mydestination = $myhostname, localhost.$mydomain, localhost
+
+# Relay and Anti-Open-Relay controls
+smtpd_relay_restrictions = permit_mynetworks, permit_sasl_authenticated, reject_unauth_destination
+
+# Local delivery
+home_mailbox = Maildir/
+
+# DKIM Milters
+milter_default_action = accept
+milter_protocol = 6
+smtpd_milters = inet:localhost:8891
+non_smtpd_milters = inet:localhost:8891
+
+# TLS / SSL
+smtpd_tls_cert_file = /etc/letsencrypt/live/{{ server_defaults.default_hostname }}/fullchain.pem
+smtpd_tls_key_file = /etc/letsencrypt/live/{{ server_defaults.default_hostname }}/privkey.pem
+smtpd_use_tls = yes
+smtpd_tls_auth_only = yes
+smtpd_tls_security_level = may
+
+# Limits
+smtpd_client_connection_count_limit = 100
+smtpd_client_connection_rate_limit = 50
+smtpd_recipient_limit = 1000
+EOF
+
+systemctl enable postfix
+systemctl restart postfix
+
+echo "[SUCCESS] Phase 2 completed successfully."

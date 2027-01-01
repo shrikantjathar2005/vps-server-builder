@@ -1,0 +1,3 @@
+{% for d in domains %}
+*@{{ d.domain }} {{ policy.dkim_selector or 's2025' }}._domainkey.{{ d.domain }}
+{% endfor %}

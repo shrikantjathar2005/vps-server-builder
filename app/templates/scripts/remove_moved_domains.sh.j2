@@ -1,0 +1,175 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# Domain & User Migration Cleanup: Remove Moved Domains & Users from Old Server
+# Cleans Postfix, Dovecot, MariaDB, OpenDKIM, Webmail, SSL SNI, and DNS
+# ==============================================================================
+set -uo pipefail
+
+BACKUP_DIR="/root/mailserver_backups/$(date +%Y%m%d_%H%M%S)_domain_move_remove"
+mkdir -p "$BACKUP_DIR"
+
+echo "[INFO] === Starting Removal of Moved Domains & Users from Old Server ==="
+
+DB_USER='{{ (db_user or "mailadmin") | replace("'", "'\\''") }}'
+DB_NAME='{{ (db_name or "mailserver") | replace("'", "'\\''") }}'
+DB_PASS='{{ (db_password or "DemoOnlyChangeMe") | replace("'", "'\\''") }}'
+
+# ------------------------------------------------------------------------------
+# 1. Postfix: Remove Sender Transports, SNI Maps & Queue Entries
+# ------------------------------------------------------------------------------
+if [ -d /etc/postfix ]; then
+    echo "[INFO] Cleaning Postfix configuration for moved domains..."
+    if [ -f /etc/postfix/sender_transport ]; then
+        cp /etc/postfix/sender_transport "$BACKUP_DIR/sender_transport.bak" 2>/dev/null || true
+        {% for d in removed_domains %}
+        grep -v -E "^@{{ d.domain | replace('.', '\\.') }}([[:space:]]|$)" /etc/postfix/sender_transport > /etc/postfix/sender_transport.tmp 2>/dev/null && mv /etc/postfix/sender_transport.tmp /etc/postfix/sender_transport || true
+        {% endfor %}
+        postmap /etc/postfix/sender_transport 2>/dev/null || true
+        echo "[INFO] Updated /etc/postfix/sender_transport and rebuilt postmap."
+    fi
+
+    if [ -f /etc/postfix/tls_server_sni.map ]; then
+        cp /etc/postfix/tls_server_sni.map "$BACKUP_DIR/tls_server_sni.map.bak" 2>/dev/null || true
+        {% for d in removed_domains %}
+        grep -v -E "^(\.)?{{ d.domain | replace('.', '\\.') }}([[:space:]]|$)" /etc/postfix/tls_server_sni.map > /etc/postfix/tls_server_sni.map.tmp 2>/dev/null && mv /etc/postfix/tls_server_sni.map.tmp /etc/postfix/tls_server_sni.map || true
+        {% if d.old_helo %}
+        grep -v -E "^(\.)?{{ d.old_helo | replace('.', '\\.') }}([[:space:]]|$)" /etc/postfix/tls_server_sni.map > /etc/postfix/tls_server_sni.map.tmp 2>/dev/null && mv /etc/postfix/tls_server_sni.map.tmp /etc/postfix/tls_server_sni.map || true
+        {% endif %}
+        {% endfor %}
+        postmap -F /etc/postfix/tls_server_sni.map 2>/dev/null || postmap /etc/postfix/tls_server_sni.map 2>/dev/null || true
+        echo "[INFO] Updated /etc/postfix/tls_server_sni.map."
+    fi
+fi
+
+# ------------------------------------------------------------------------------
+# 2. MariaDB: Delete Domains, Virtual Users & Aliases
+# ------------------------------------------------------------------------------
+if command -v mariadb &>/dev/null || command -v mysql &>/dev/null; then
+    echo "[INFO] Removing moved domains, mailbox users, and aliases from MariaDB..."
+    SQL_TEMP="/tmp/remove_moved_domains_$$.sql"
+    cat > "$SQL_TEMP" <<'EOSQL'
+USE `{{ db_name or 'mailserver' }}`;
+
+{% for d in removed_domains %}
+DELETE FROM `aliases` WHERE `source` LIKE '%@{{ d.domain }}' OR `destination` LIKE '%@{{ d.domain }}';
+{% if d.users %}
+{% for u_email in d.users %}
+DELETE FROM `users` WHERE `email` = '{{ u_email }}';
+DELETE FROM `aliases` WHERE `source` = '{{ u_email }}' OR `destination` = '{{ u_email }}';
+{% endfor %}
+{% endif %}
+DELETE FROM `users` WHERE `domain` = '{{ d.domain }}' OR `email` LIKE '%@{{ d.domain }}';
+DELETE FROM `domains` WHERE `name` = '{{ d.domain }}';
+{% endfor %}
+EOSQL
+
+    if command -v mariadb &>/dev/null; then
+        mariadb < "$SQL_TEMP" 2>/dev/null || mariadb -u"$DB_USER" -p"$DB_PASS" < "$SQL_TEMP" 2>/dev/null || true
+    elif command -v mysql &>/dev/null; then
+        mysql < "$SQL_TEMP" 2>/dev/null || mysql -u"$DB_USER" -p"$DB_PASS" < "$SQL_TEMP" 2>/dev/null || true
+    fi
+    rm -f "$SQL_TEMP"
+    echo "[INFO] MariaDB domain and user records removed."
+fi
+
+# ------------------------------------------------------------------------------
+# 3. Dovecot & Webmail: Remove Maildirs, Active Sessions & Webmail Domain Config
+# ------------------------------------------------------------------------------
+echo "[INFO] Removing Dovecot virtual maildirs and Webmail domain configs..."
+{% for d in removed_domains %}
+if command -v doveadm &>/dev/null; then
+    doveadm kick '*@{{ d.domain }}' 2>/dev/null || true
+    {% if d.users %}
+    {% for u_email in d.users %}
+    doveadm kick '{{ u_email }}' 2>/dev/null || true
+    {% endfor %}
+    {% endif %}
+fi
+
+if [ -d "/var/vmail/{{ d.domain }}" ]; then
+    tar -czf "$BACKUP_DIR/vmail_{{ d.domain }}.tar.gz" -C /var/vmail "{{ d.domain }}" 2>/dev/null || true
+    rm -rf "/var/vmail/{{ d.domain }}"
+    echo "[INFO] Removed maildir /var/vmail/{{ d.domain }}"
+fi
+
+if [ -f "/var/www/html/webmail/data/_data_/_default_/domains/{{ d.domain }}.ini" ]; then
+    mv "/var/www/html/webmail/data/_data_/_default_/domains/{{ d.domain }}.ini" "$BACKUP_DIR/{{ d.domain }}.ini.bak" 2>/dev/null || rm -f "/var/www/html/webmail/data/_data_/_default_/domains/{{ d.domain }}.ini"
+    echo "[INFO] Removed Webmail domain config for {{ d.domain }}"
+fi
+{% endfor %}
+
+# ------------------------------------------------------------------------------
+# 4. OpenDKIM: Remove DKIM Keys, KeyTable, SigningTable & TrustedHosts
+# ------------------------------------------------------------------------------
+if [ -d /etc/opendkim ]; then
+    echo "[INFO] Removing OpenDKIM keys and signing table entries for moved domains..."
+    [ -f /etc/opendkim/KeyTable ] && cp /etc/opendkim/KeyTable "$BACKUP_DIR/KeyTable.bak" 2>/dev/null || true
+    [ -f /etc/opendkim/SigningTable ] && cp /etc/opendkim/SigningTable "$BACKUP_DIR/SigningTable.bak" 2>/dev/null || true
+    [ -f /etc/opendkim/TrustedHosts ] && cp /etc/opendkim/TrustedHosts "$BACKUP_DIR/TrustedHosts.bak" 2>/dev/null || true
+
+    {% for d in removed_domains %}
+    if [ -d "/etc/opendkim/keys/{{ d.domain }}" ]; then
+        mv "/etc/opendkim/keys/{{ d.domain }}" "$BACKUP_DIR/opendkim_keys_{{ d.domain }}" 2>/dev/null || rm -rf "/etc/opendkim/keys/{{ d.domain }}"
+        echo "[INFO] Removed /etc/opendkim/keys/{{ d.domain }}"
+    fi
+
+    if [ -f /etc/opendkim/KeyTable ]; then
+        grep -v -E "(\.|[[:space:]]|/){{ d.domain | replace('.', '\\.') }}(:|/|[[:space:]]|$)" /etc/opendkim/KeyTable > /etc/opendkim/KeyTable.tmp 2>/dev/null && mv /etc/opendkim/KeyTable.tmp /etc/opendkim/KeyTable || true
+    fi
+
+    if [ -f /etc/opendkim/SigningTable ]; then
+        grep -v -E "(@|\.)({{ d.domain | replace('.', '\\.') }})([[:space:]]|$)" /etc/opendkim/SigningTable > /etc/opendkim/SigningTable.tmp 2>/dev/null && mv /etc/opendkim/SigningTable.tmp /etc/opendkim/SigningTable || true
+    fi
+
+    if [ -f /etc/opendkim/TrustedHosts ]; then
+        grep -v -E "^(\*\.)?{{ d.domain | replace('.', '\\.') }}$" /etc/opendkim/TrustedHosts > /etc/opendkim/TrustedHosts.tmp 2>/dev/null && mv /etc/opendkim/TrustedHosts.tmp /etc/opendkim/TrustedHosts || true
+    fi
+    {% endfor %}
+fi
+
+# ------------------------------------------------------------------------------
+# 5. DNS, Hosts & SSL Certificates (if configured on Old Server)
+# ------------------------------------------------------------------------------
+echo "[INFO] Cleaning DNS zones, /etc/hosts, and SSL certificates if present on old server..."
+{% for d in removed_domains %}
+if [ -f /etc/hosts ]; then
+    cp /etc/hosts "$BACKUP_DIR/hosts.bak" 2>/dev/null || true
+    grep -v -E "([[:space:]]|\.)({{ d.domain | replace('.', '\\.') }})([[:space:]]|$)" /etc/hosts > /etc/hosts.tmp 2>/dev/null && cat /etc/hosts.tmp > /etc/hosts && rm -f /etc/hosts.tmp || true
+fi
+
+# Clean BIND9 / named zone files if configured
+for zfile in "/etc/bind/zones/db.{{ d.domain }}" "/etc/bind/db.{{ d.domain }}" "/var/cache/bind/db.{{ d.domain }}" "/var/named/{{ d.domain }}.zone"; do
+    if [ -f "$zfile" ]; then
+        mv "$zfile" "$BACKUP_DIR/" 2>/dev/null || rm -f "$zfile"
+        echo "[INFO] Removed DNS zone file $zfile"
+    fi
+done
+
+if [ -f /etc/bind/named.conf.local ]; then
+    cp /etc/bind/named.conf.local "$BACKUP_DIR/named.conf.local.bak" 2>/dev/null || true
+    sed -i '/zone "{{ d.domain | replace(".", "\\.") }}"/,/};/d' /etc/bind/named.conf.local 2>/dev/null || true
+fi
+
+if [ -f "/etc/dnsmasq.d/{{ d.domain }}.conf" ]; then
+    rm -f "/etc/dnsmasq.d/{{ d.domain }}.conf" 2>/dev/null || true
+fi
+
+# Clean domain-specific Let's Encrypt certificate if present
+if [ -d "/etc/letsencrypt/live/{{ d.domain }}" ]; then
+    certbot delete --cert-name "{{ d.domain }}" --non-interactive 2>/dev/null || rm -rf "/etc/letsencrypt/live/{{ d.domain }}" "/etc/letsencrypt/archive/{{ d.domain }}" "/etc/letsencrypt/renewal/{{ d.domain }}.conf" 2>/dev/null || true
+fi
+{% endfor %}
+
+# ------------------------------------------------------------------------------
+# 6. Reload Services on Old Server
+# ------------------------------------------------------------------------------
+echo "[INFO] Reloading services on old server..."
+systemctl reload postfix 2>/dev/null || systemctl restart postfix 2>/dev/null || true
+systemctl reload dovecot 2>/dev/null || systemctl restart dovecot 2>/dev/null || true
+systemctl reload opendkim 2>/dev/null || systemctl restart opendkim 2>/dev/null || true
+systemctl is-active named &>/dev/null && systemctl reload named 2>/dev/null || true
+systemctl is-active bind9 &>/dev/null && systemctl reload bind9 2>/dev/null || true
+systemctl is-active dnsmasq &>/dev/null && systemctl reload dnsmasq 2>/dev/null || true
+systemctl reload apache2 2>/dev/null || true
+
+echo "[SUCCESS] Moved domains and users completely removed from old server (Postfix, Dovecot, MariaDB, OpenDKIM & DNS)!"

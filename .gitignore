@@ -1,0 +1,16 @@
+.venv/
+.env*
+__pycache__/
+.pytest_cache/
+.DS_Store
+*.db*
+*.sqlite*
+*.pem
+*.key
+*.zip
+*.log
+*.xlsx
+builds/
+.backups/
+app/data/
+!examples/*Demo.xlsx

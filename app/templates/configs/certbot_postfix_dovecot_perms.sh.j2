@@ -1,0 +1,8 @@
+#!/bin/sh
+set -e
+setfacl -m g:postfix:rx /etc/letsencrypt /etc/letsencrypt/live /etc/letsencrypt/archive || true
+find /etc/letsencrypt -type f -name 'privkey*.pem' -exec setfacl -m g:postfix:r {} \; 2>/dev/null || true
+setfacl -m g:dovecot:rx /etc/letsencrypt /etc/letsencrypt/live /etc/letsencrypt/archive 2>/dev/null || true
+find /etc/letsencrypt -type f -name 'privkey*.pem' -exec setfacl -m g:dovecot:r {} \; 2>/dev/null || true
+systemctl reload postfix || systemctl restart postfix || true
+systemctl reload dovecot || systemctl restart dovecot || true

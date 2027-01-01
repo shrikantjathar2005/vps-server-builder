@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# Phase 0: Preflight Diagnostics & System Bootstrap (Testing Server)
+# ==============================================================================
+set -euo pipefail
+
+BACKUP_DIR="/root/mailserver_backups/$(date +%Y%m%d_%H%M%S)_phase0"
+mkdir -p "$BACKUP_DIR"
+
+echo "[INFO] === Phase 0: Preflight Diagnostics & System Bootstrap ==="
+
+# 1. Preflight Diagnostics
+echo "[PREFLIGHT] Checking OS environment..."
+if [ -f /etc/os-release ]; then
+    . /etc/os-release
+    echo "  OS Detected: $NAME $VERSION"
+fi
+
+echo "[PREFLIGHT] Checking Outbound Port 25 Connectivity..."
+if command -v nc >/dev/null 2>&1; then
+    if nc -vz -w 5 smtp.gmail.com 25 2>/dev/null; then
+        echo "  [OK] Outbound Port 25 is OPEN."
+    else
+        echo "  [WARN] Outbound Port 25 to smtp.gmail.com:25 timed out or blocked!"
+        echo "  [ACTION REQUIRED] Ensure your cloud hosting provider has unblocked TCP port 25."
+    fi
+else
+    echo "  [INFO] nc tool will be installed during bootstrap to test port 25."
+fi
+
+echo "[PREFLIGHT] Checking Default Outbound IP and Route..."
+if command -v ip >/dev/null 2>&1; then
+    DEF_IP=$(ip route get 1.1.1.1 2>/dev/null | grep src | awk '{print $7}' || true)
+    echo "  Detected Gateway / Primary IP: ${DEF_IP:-Unknown}"
+fi
+
+# 2. Hostname Configuration
+echo "[INFO] Setting hostname to {{ server_defaults.default_hostname }}..."
+hostnamectl set-hostname "{{ server_defaults.default_hostname }}" || true
+
+# 3. Configure /etc/hosts
+if [ -f /etc/hosts ]; then
+    cp /etc/hosts "$BACKUP_DIR/hosts.bak"
+fi
+
+cat > /etc/hosts <<'EOF'
+127.0.0.1 localhost
+127.0.1.1 {{ server_defaults.default_hostname }} {{ server_defaults.default_hostname.split('.')[0] }}
+EOF
+
+# 4. System packages update
+echo "[INFO] Updating APT repositories..."
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -y
+
+echo "[INFO] Installing essential dependencies..."
+apt-get install -y --no-install-recommends \
+    net-tools firewalld vim unzip curl gnupg2 ca-certificates lsof rsyslog acl openssl
+
+# 5. Configure firewalld
+echo "[INFO] Configuring firewalld rules for mail services..."
+systemctl enable firewalld || true
+systemctl start firewalld || true
+
+firewall-cmd --permanent --add-port=25/tcp || true
+firewall-cmd --permanent --add-port=80/tcp || true
+firewall-cmd --permanent --add-port=443/tcp || true
+firewall-cmd --permanent --add-port=110/tcp || true
+firewall-cmd --permanent --add-port=143/tcp || true
+firewall-cmd --permanent --add-port=465/tcp || true
+firewall-cmd --permanent --add-port=587/tcp || true
+firewall-cmd --permanent --add-port=993/tcp || true
+firewall-cmd --permanent --add-port=995/tcp || true
+firewall-cmd --permanent --add-service=http || true
+firewall-cmd --permanent --add-service=https || true
+firewall-cmd --permanent --add-service=smtp || true
+firewall-cmd --permanent --add-service=imap || true
+firewall-cmd --reload || true
+
+# 6. Configure rsyslog for /var/log/mail.log
+echo "[INFO] Configuring rsyslog for mail logging..."
+touch /var/log/mail.log
+chown syslog:adm /var/log/mail.log 2>/dev/null || chown root:adm /var/log/mail.log 2>/dev/null || true
+chmod 0640 /var/log/mail.log
+systemctl restart rsyslog || true
+
+# 7. Retest port 25 after nc installation
+if nc -vz -w 5 smtp.gmail.com 25 2>/dev/null; then
+    echo "[PREFLIGHT CHECK] Outbound Port 25 test SUCCESS."
+else
+    echo "[PREFLIGHT WARNING] Outbound Port 25 test FAILED. Contact VPS provider if mail cannot be sent."
+fi
+
+echo "[SUCCESS] Phase 0 bootstrap completed successfully."

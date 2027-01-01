@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# Phase 1: OpenDKIM Installation, Key Generation & Tables (Testing Server)
+# ==============================================================================
+set -euo pipefail
+
+BACKUP_DIR="/root/mailserver_backups/$(date +%Y%m%d_%H%M%S)_phase1"
+mkdir -p "$BACKUP_DIR"
+
+echo "[INFO] === Phase 1: OpenDKIM Setup & Key Generation ==="
+
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -y
+apt-get install -y opendkim opendkim-tools
+
+mkdir -p /etc/opendkim/keys
+chown -R opendkim:opendkim /etc/opendkim
+chmod 0750 /etc/opendkim
+chmod 0700 /etc/opendkim/keys
+
+# 1. Generate DKIM keys for all domains
+{% for d in domains %}
+echo "[INFO] Processing DKIM key for {{ d.domain }}..."
+mkdir -p "/etc/opendkim/keys/{{ d.domain }}"
+if [ ! -s "/etc/opendkim/keys/{{ d.domain }}/{{ policy.dkim_selector or 's2025' }}.private" ]; then
+    opendkim-genkey -b {{ policy.dkim_bits or 2048 }} -s "{{ policy.dkim_selector or 's2025' }}" -d "{{ d.domain }}" -D "/etc/opendkim/keys/{{ d.domain }}" 2>/dev/null || true
+fi
+if [ ! -s "/etc/opendkim/keys/{{ d.domain }}/{{ policy.dkim_selector or 's2025' }}.private" ]; then
+    echo "[INFO] Using openssl fallback to generate 2048-bit RSA key for {{ d.domain }}..."
+    openssl genrsa -out "/etc/opendkim/keys/{{ d.domain }}/{{ policy.dkim_selector or 's2025' }}.private" {{ policy.dkim_bits or 2048 }} 2>/dev/null
+fi
+if [ ! -s "/etc/opendkim/keys/{{ d.domain }}/{{ policy.dkim_selector or 's2025' }}.txt" ] || ! grep -q "p=" "/etc/opendkim/keys/{{ d.domain }}/{{ policy.dkim_selector or 's2025' }}.txt" 2>/dev/null; then
+    PUBKEY=$(openssl rsa -in "/etc/opendkim/keys/{{ d.domain }}/{{ policy.dkim_selector or 's2025' }}.private" -pubout -outform PEM 2>/dev/null | grep -v -- '^-' | tr -d '\r\n[:space:]')
+    printf "%s._domainkey\tIN\tTXT\t( \"v=DKIM1; k=rsa; \"\n\t  \"p=%s\" )  ; ----- DKIM key %s for %s\n" "{{ policy.dkim_selector or 's2025' }}" "$PUBKEY" "{{ policy.dkim_selector or 's2025' }}" "{{ d.domain }}" > "/etc/opendkim/keys/{{ d.domain }}/{{ policy.dkim_selector or 's2025' }}.txt"
+fi
+chown -R opendkim:opendkim "/etc/opendkim/keys/{{ d.domain }}"
+chmod 0600 "/etc/opendkim/keys/{{ d.domain }}/{{ policy.dkim_selector or 's2025' }}.private"
+chmod 0644 "/etc/opendkim/keys/{{ d.domain }}/{{ policy.dkim_selector or 's2025' }}.txt"
+
+echo "=== DKIM_KEY_START:{{ d.domain }} ==="
+cat "/etc/opendkim/keys/{{ d.domain }}/{{ policy.dkim_selector or 's2025' }}.txt"
+echo "=== DKIM_KEY_END:{{ d.domain }} ==="
+{% endfor %}
+
+# 2. Write KeyTable
+if [ -f /etc/opendkim/KeyTable ]; then
+    cp /etc/opendkim/KeyTable "$BACKUP_DIR/KeyTable.bak"
+fi
+cat > /etc/opendkim/KeyTable <<'EOF'
+{% for d in domains %}
+{{ policy.dkim_selector or 's2025' }}._domainkey.{{ d.domain }} {{ d.domain }}:{{ policy.dkim_selector or 's2025' }}:/etc/opendkim/keys/{{ d.domain }}/{{ policy.dkim_selector or 's2025' }}.private
+{% endfor %}
+EOF
+
+# 3. Write SigningTable
+if [ -f /etc/opendkim/SigningTable ]; then
+    cp /etc/opendkim/SigningTable "$BACKUP_DIR/SigningTable.bak"
+fi
+cat > /etc/opendkim/SigningTable <<'EOF'
+{% for d in domains %}
+*@{{ d.domain }} {{ policy.dkim_selector or 's2025' }}._domainkey.{{ d.domain }}
+{% endfor %}
+EOF
+
+# 4. Write TrustedHosts
+if [ -f /etc/opendkim/TrustedHosts ]; then
+    cp /etc/opendkim/TrustedHosts "$BACKUP_DIR/TrustedHosts.bak"
+fi
+cat > /etc/opendkim/TrustedHosts <<'EOF'
+127.0.0.1
+::1
+localhost
+{{ server_defaults.default_hostname }}
+{% for ip in ips %}
+{{ ip.ip }}
+{% endfor %}
+{% for d in domains %}
+{{ d.domain }}
+{% endfor %}
+EOF
+
+# 5. Write /etc/opendkim.conf
+if [ -f /etc/opendkim.conf ]; then
+    cp /etc/opendkim.conf "$BACKUP_DIR/opendkim.conf.bak"
+fi
+cat > /etc/opendkim.conf <<'EOF'
+Syslog                  yes
+SyslogSuccess           yes
+LogWhy                  yes
+UMask                   002
+UserID                  opendkim:opendkim
+PidFile                 /run/opendkim/opendkim.pid
+Mode                    sv
+Socket                  inet:8891@localhost
+AutoRestart             yes
+AutoRestartRate         10/1h
+KeyTable                /etc/opendkim/KeyTable
+SigningTable            refile:/etc/opendkim/SigningTable
+ExternalIgnoreList      refile:/etc/opendkim/TrustedHosts
+InternalHosts           refile:/etc/opendkim/TrustedHosts
+RequireSafekeys         False
+Canonicalization        relaxed/simple
+OversignHeaders         From
+EOF
+
+# 6. Configure /etc/default/opendkim and runtime directory
+mkdir -p /etc/default /run/opendkim
+cat > /etc/default/opendkim <<'EOF'
+RUNDIR=/run/opendkim
+SOCKET="inet:8891@localhost"
+EOF
+
+chown -R opendkim:opendkim /etc/opendkim /run/opendkim
+chmod 0755 /run/opendkim
+chmod 0750 /etc/opendkim
+
+# 7. Handle systemd socket conflicts and restart cleanly
+systemctl daemon-reload 2>/dev/null || true
+systemctl stop opendkim.socket 2>/dev/null || true
+systemctl disable opendkim.socket 2>/dev/null || true
+
+# Kill any stale hanging opendkim processes
+pkill -9 opendkim 2>/dev/null || true
+rm -f /run/opendkim/opendkim.pid /run/opendkim/opendkim.sock
+
+systemctl enable opendkim 2>/dev/null || true
+if ! systemctl restart opendkim 2>/dev/null; then
+    echo "[WARN] systemctl restart opendkim encountered an issue, starting daemon directly..."
+    opendkim -x /etc/opendkim.conf -u opendkim 2>/dev/null || true
+fi
+
+sleep 1
+if nc -z 127.0.0.1 8891 2>/dev/null || lsof -i :8891 2>/dev/null || pgrep opendkim >/dev/null; then
+    echo "[INFO] OpenDKIM is running and ready on port 8891."
+else
+    echo "[INFO] Starting OpenDKIM fallback..."
+    opendkim -x /etc/opendkim.conf -u opendkim 2>/dev/null || true
+fi
+
+echo "[SUCCESS] Phase 1 completed successfully."

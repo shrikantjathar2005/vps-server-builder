@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# Phase 6: Postfix SQL Maps, Virtual Mailboxes & Dovecot SASL
+# ==============================================================================
+set -euo pipefail
+
+BACKUP_DIR="/root/mailserver_backups/$(date +%Y%m%d_%H%M%S)_phase6"
+mkdir -p "$BACKUP_DIR"
+
+echo "[INFO] === Phase 6: Postfix SQL Maps & SASL Auth Configuration ==="
+
+mkdir -p /etc/postfix/sql
+
+# 1. Write virtual_domains.cf
+cat > /etc/postfix/sql/virtual_domains.cf <<'EOF'
+user = {{ server_defaults.db_user }}
+password = {{ server_defaults.db_password }}
+hosts = 127.0.0.1
+dbname = {{ server_defaults.db_name }}
+query = SELECT name FROM domains WHERE name='%s'
+EOF
+
+# 2. Write virtual_mailboxes.cf
+cat > /etc/postfix/sql/virtual_mailboxes.cf <<'EOF'
+user = {{ server_defaults.db_user }}
+password = {{ server_defaults.db_password }}
+hosts = 127.0.0.1
+dbname = {{ server_defaults.db_name }}
+query = SELECT email FROM users WHERE email='%s' AND active=1
+EOF
+
+# 3. Write virtual_aliases.cf
+cat > /etc/postfix/sql/virtual_aliases.cf <<'EOF'
+user = {{ server_defaults.db_user }}
+password = {{ server_defaults.db_password }}
+hosts = 127.0.0.1
+dbname = {{ server_defaults.db_name }}
+query = SELECT destination FROM aliases WHERE source='%s'
+EOF
+
+# Set permissions
+chgrp postfix /etc/postfix/sql/virtual_*.cf
+chmod 640 /etc/postfix/sql/virtual_*.cf
+
+# 4. Update Postfix main.cf with virtual configuration & Dovecot SASL
+postconf -e "virtual_mailbox_domains = mysql:/etc/postfix/sql/virtual_domains.cf"
+postconf -e "virtual_mailbox_maps = mysql:/etc/postfix/sql/virtual_mailboxes.cf"
+postconf -e "virtual_alias_maps = mysql:/etc/postfix/sql/virtual_aliases.cf"
+postconf -e "virtual_transport = lmtp:unix:private/dovecot-lmtp"
+
+postconf -e "smtpd_sasl_type = dovecot"
+postconf -e "smtpd_sasl_path = private/auth"
+postconf -e "smtpd_sasl_auth_enable = yes"
+postconf -e "smtpd_sasl_security_options = noanonymous"
+
+systemctl restart postfix
+
+# Test SQL maps
+echo "[INFO] Testing SQL map lookups..."
+{% if domains %}
+postmap -q '{{ domains[0].domain }}' mysql:/etc/postfix/sql/virtual_domains.cf || true
+{% endif %}
+
+echo "[SUCCESS] Phase 6 completed successfully."

@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# Phase 5: Dovecot LMTP, Maildir & MySQL Authentication
+# ==============================================================================
+set -euo pipefail
+
+BACKUP_DIR="/root/mailserver_backups/$(date +%Y%m%d_%H%M%S)_phase5"
+mkdir -p "$BACKUP_DIR"
+
+echo "[INFO] === Phase 5: Dovecot Installation & Virtual Mailbox Setup ==="
+
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -y
+apt-get install -y dovecot-core dovecot-imapd dovecot-pop3d dovecot-lmtpd dovecot-mysql postfix-mysql
+
+# 1. Create vmail user & group
+if ! getent group vmail >/dev/null 2>&1; then
+    groupadd -g {{ server_defaults.vmail_gid }} vmail || groupadd vmail
+fi
+
+if ! id -u vmail >/dev/null 2>&1; then
+    useradd --system -u {{ server_defaults.vmail_uid }} -g vmail -d /var/vmail -m vmail || useradd --system -g vmail -d /var/vmail -m vmail
+fi
+
+mkdir -p /var/vmail
+chown -R vmail:vmail /var/vmail
+chmod 750 /var/vmail
+
+# 2. Write 10-mail.conf
+cat > /etc/dovecot/conf.d/10-mail.conf <<'EOF'
+mail_location = maildir:/var/vmail/%d/%n
+first_valid_uid = {{ server_defaults.vmail_uid }}
+last_valid_uid = 4000
+namespace inbox {
+  inbox = yes
+  mailbox Drafts {
+    special_use = \Drafts
+    auto = subscribe
+  }
+  mailbox Junk {
+    special_use = \Junk
+    auto = subscribe
+  }
+  mailbox Sent {
+    special_use = \Sent
+    auto = subscribe
+  }
+  mailbox "Sent Messages" {
+    special_use = \Sent
+  }
+  mailbox Trash {
+    special_use = \Trash
+    auto = subscribe
+  }
+}
+EOF
+
+# 3. Write 10-auth.conf
+cat > /etc/dovecot/conf.d/10-auth.conf <<'EOF'
+disable_plaintext_auth = no
+auth_mechanisms = plain login
+!include auth-sql.conf.ext
+EOF
+
+# 4. Write auth-sql.conf.ext
+cat > /etc/dovecot/conf.d/auth-sql.conf.ext <<'EOF'
+passdb {
+  driver = sql
+  args = /etc/dovecot/dovecot-sql.conf.ext
+}
+userdb {
+  driver = static
+  args = uid={{ server_defaults.vmail_uid }} gid={{ server_defaults.vmail_gid }} home=/var/vmail/%d/%n
+}
+EOF
+
+# 5. Write dovecot-sql.conf.ext
+cat > /etc/dovecot/dovecot-sql.conf.ext <<'EOF'
+driver = mysql
+connect = host=127.0.0.1 dbname={{ server_defaults.db_name }} user={{ server_defaults.db_user }} password={{ server_defaults.db_password }}
+default_pass_scheme = {{ 'PLAIN' if server_defaults.plain_password_scheme else 'SHA512-CRYPT' }}
+password_query = SELECT email AS user, password FROM users WHERE email='%u' AND active=1
+user_query = SELECT email AS user, {{ server_defaults.vmail_uid }} AS uid, {{ server_defaults.vmail_gid }} AS gid, '/var/vmail/%d/%n' as home, CONCAT('maildir:storage=', quota_mb, 'M') as quota_rule FROM users WHERE email='%u' AND active=1
+iterate_query = SELECT email AS user FROM users WHERE active=1
+EOF
+
+chown root:dovecot /etc/dovecot/dovecot-sql.conf.ext
+chmod 640 /etc/dovecot/dovecot-sql.conf.ext
+
+# 6. Write 10-master.conf (LMTP + Auth sockets + tuning)
+cat > /etc/dovecot/conf.d/10-master.conf <<'EOF'
+service imap-login {
+  inet_listener imap {
+    port = 143
+  }
+  inet_listener imaps {
+    port = 993
+    ssl = yes
+  }
+  process_min_avail = 4
+  service_count = 0
+  process_limit = 512
+  client_limit = 1024
+}
+
+service pop3-login {
+  inet_listener pop3 {
+    port = 110
+  }
+  inet_listener pop3s {
+    port = 995
+    ssl = yes
+  }
+  process_min_avail = 4
+  service_count = 0
+  process_limit = 512
+  client_limit = 1024
+}
+
+service lmtp {
+  unix_listener /var/spool/postfix/private/dovecot-lmtp {
+    mode = 0600
+    user = postfix
+    group = postfix
+  }
+}
+
+service auth {
+  unix_listener /var/spool/postfix/private/auth {
+    mode = 0666
+    user = postfix
+    group = postfix
+  }
+  unix_listener auth-userdb {
+    mode = 0600
+    user = vmail
+    group = vmail
+  }
+}
+
+service auth-worker {
+  user = root
+}
+EOF
+
+# 7. Write 10-ssl.conf
+cat > /etc/dovecot/conf.d/10-ssl.conf <<'EOF'
+ssl = required
+ssl_cert = </etc/letsencrypt/live/{{ server_defaults.default_hostname }}/fullchain.pem
+ssl_key = </etc/letsencrypt/live/{{ server_defaults.default_hostname }}/privkey.pem
+EOF
+
+# Ensure fallback certs exist for all HELO hostnames if Let's Encrypt has not run yet
+{% for ip in ips %}
+mkdir -p "/etc/letsencrypt/live/{{ ip.helo_hostname }}"
+if [ ! -f "/etc/letsencrypt/live/{{ ip.helo_hostname }}/fullchain.pem" ]; then
+    openssl req -x509 -nodes -days 365 -newkey rsa:2048 \
+        -keyout "/etc/letsencrypt/live/{{ ip.helo_hostname }}/privkey.pem" \
+        -out "/etc/letsencrypt/live/{{ ip.helo_hostname }}/fullchain.pem" \
+        -subj "/CN={{ ip.helo_hostname }}" 2>/dev/null || true
+fi
+{% endfor %}
+chmod 0640 /etc/letsencrypt/live/*/*.pem 2>/dev/null || true
+
+# 8. Write 99-localname-ssl.conf for SNI
+cat > /etc/dovecot/conf.d/99-localname-ssl.conf <<'EOF'
+{% for ip in ips %}
+local_name {{ ip.helo_hostname }} {
+  ssl_cert = </etc/letsencrypt/live/{{ ip.helo_hostname }}/fullchain.pem
+  ssl_key = </etc/letsencrypt/live/{{ ip.helo_hostname }}/privkey.pem
+}
+{% endfor %}
+EOF
+
+systemctl enable dovecot
+systemctl restart dovecot
+
+echo "[SUCCESS] Phase 5 completed successfully."

@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# Incremental Addition: Add New Domains & Users Without Full Server Rebuild
+# ==============================================================================
+set -euo pipefail
+
+BACKUP_DIR="/root/mailserver_backups/$(date +%Y%m%d_%H%M%S)_incremental_add"
+mkdir -p "$BACKUP_DIR"
+
+echo "[INFO] === Starting Incremental Addition of Domains & Mailbox Users ==="
+
+SELECTOR="{{ (policy and policy.dkim_selector) or dkim_selector or 's2025' }}"
+DB_USER='{{ ((server_defaults and server_defaults.db_user) or db_user or "mailadmin") | replace("'", "'\\''") }}'
+DB_NAME='{{ ((server_defaults and server_defaults.db_name) or db_name or "mailserver") | replace("'", "'\\''") }}'
+DB_PASS='{{ ((server_defaults and server_defaults.db_password) or db_password or "DemoOnlyChangeMe") | replace("'", "'\\''") }}'
+
+# ------------------------------------------------------------------------------
+# 1. Generate DKIM Keys & Update OpenDKIM Tables
+# ------------------------------------------------------------------------------
+if [ -d /etc/opendkim ]; then
+    echo "[INFO] Configuring OpenDKIM for new domains..."
+    mkdir -p /etc/opendkim/keys
+    
+    {% for d in new_domains %}
+    echo "[INFO] Processing DKIM key for new domain: {{ d.domain }}..."
+    mkdir -p "/etc/opendkim/keys/{{ d.domain }}"
+    
+    if [ ! -s "/etc/opendkim/keys/{{ d.domain }}/${SELECTOR}.private" ]; then
+        opendkim-genkey -b {{ (policy and policy.dkim_bits) or 2048 }} -s "${SELECTOR}" -d "{{ d.domain }}" -D "/etc/opendkim/keys/{{ d.domain }}" 2>/dev/null || true
+    fi
+    if [ ! -s "/etc/opendkim/keys/{{ d.domain }}/${SELECTOR}.private" ]; then
+        openssl genrsa -out "/etc/opendkim/keys/{{ d.domain }}/${SELECTOR}.private" {{ (policy and policy.dkim_bits) or 2048 }} 2>/dev/null
+    fi
+    if [ ! -s "/etc/opendkim/keys/{{ d.domain }}/${SELECTOR}.txt" ] || ! grep -q "p=" "/etc/opendkim/keys/{{ d.domain }}/${SELECTOR}.txt" 2>/dev/null; then
+        PUBKEY=$(openssl rsa -in "/etc/opendkim/keys/{{ d.domain }}/${SELECTOR}.private" -pubout -outform PEM 2>/dev/null | grep -v -- '^-' | tr -d '\r\n[:space:]')
+        printf "%s._domainkey\tIN\tTXT\t( \"v=DKIM1; k=rsa; \"\n\t  \"p=%s\" )  ; ----- DKIM key %s for %s\n" "${SELECTOR}" "$PUBKEY" "${SELECTOR}" "{{ d.domain }}" > "/etc/opendkim/keys/{{ d.domain }}/${SELECTOR}.txt"
+    fi
+    
+    chown -R opendkim:opendkim "/etc/opendkim/keys/{{ d.domain }}" 2>/dev/null || true
+    chmod 0600 "/etc/opendkim/keys/{{ d.domain }}/${SELECTOR}.private" 2>/dev/null || true
+    chmod 0644 "/etc/opendkim/keys/{{ d.domain }}/${SELECTOR}.txt" 2>/dev/null || true
+
+    # Append to KeyTable if not already present
+    if [ -f /etc/opendkim/KeyTable ]; then
+        if ! grep -qF "${SELECTOR}._domainkey.{{ d.domain }}" /etc/opendkim/KeyTable; then
+            echo "${SELECTOR}._domainkey.{{ d.domain }} {{ d.domain }}:${SELECTOR}:/etc/opendkim/keys/{{ d.domain }}/${SELECTOR}.private" >> /etc/opendkim/KeyTable
+        fi
+    fi
+
+    # Append to SigningTable if not already present
+    if [ -f /etc/opendkim/SigningTable ]; then
+        if ! grep -qF "*@{{ d.domain }}" /etc/opendkim/SigningTable; then
+            echo "*@{{ d.domain }} ${SELECTOR}._domainkey.{{ d.domain }}" >> /etc/opendkim/SigningTable
+        fi
+    fi
+
+    # Append to TrustedHosts if not already present
+    if [ -f /etc/opendkim/TrustedHosts ]; then
+        if ! grep -qF "{{ d.domain }}" /etc/opendkim/TrustedHosts; then
+            echo "{{ d.domain }}" >> /etc/opendkim/TrustedHosts
+        fi
+    fi
+
+    echo "=== DKIM_KEY_START:{{ d.domain }} ==="
+    cat "/etc/opendkim/keys/{{ d.domain }}/${SELECTOR}.txt"
+    echo "=== DKIM_KEY_END:{{ d.domain }} ==="
+    {% endfor %}
+fi
+
+# ------------------------------------------------------------------------------
+# 2. Add Domains & Mailbox Users into MariaDB (if active)
+# ------------------------------------------------------------------------------
+if command -v mariadb &>/dev/null && systemctl is-active mariadb &>/dev/null; then
+    echo "[INFO] Inserting new domains and virtual mailboxes into MariaDB..."
+    SQL_TEMP="/tmp/incremental_add_$$.sql"
+    cat > "$SQL_TEMP" <<'EOSQL'
+USE `{{ server_defaults.db_name or 'mailserver' }}`;
+
+{% for d in new_domains %}
+INSERT IGNORE INTO `domains` (`name`) VALUES ('{{ d.domain }}');
+
+{% if d.mailboxes %}
+  {% for mb in d.mailboxes %}
+INSERT INTO `users` (`email`, `domain`, `password`, `quota_mb`, `active`) 
+VALUES ('{{ mb.email }}', '{{ d.domain }}', '{{ mb.password or "DemoOnlyChangeMe" }}', {{ mb.quota_mb or 0 }}, 1)
+ON DUPLICATE KEY UPDATE `password`='{{ mb.password or "DemoOnlyChangeMe" }}', `active`=1;
+  {% endfor %}
+{% else %}
+INSERT INTO `users` (`email`, `domain`, `password`, `quota_mb`, `active`) 
+VALUES ('{{ d.mailbox_username or "admin" }}@{{ d.domain }}', '{{ d.domain }}', '{{ d.mailbox_password or "DemoOnlyChangeMe" }}', 0, 1)
+ON DUPLICATE KEY UPDATE `password`='{{ d.mailbox_password or "DemoOnlyChangeMe" }}', `active`=1;
+{% endif %}
+
+{% for al in d.aliases %}
+INSERT INTO `aliases` (`source`, `destination`) VALUES ('{{ al.source }}', '{{ al.destination }}')
+ON DUPLICATE KEY UPDATE `destination`='{{ al.destination }}';
+{% endfor %}
+{% endfor %}
+EOSQL
+
+    mariadb -u"$DB_USER" -p"$DB_PASS" < "$SQL_TEMP" 2>/dev/null || mariadb < "$SQL_TEMP"
+    rm -f "$SQL_TEMP"
+    echo "[INFO] MariaDB records updated successfully."
+fi
+
+# ------------------------------------------------------------------------------
+# 3. Update Postfix Multi-IP Sender Transports
+# ------------------------------------------------------------------------------
+if [ -f /etc/postfix/sender_transport ]; then
+    echo "[INFO] Updating Postfix sender transports..."
+    cp /etc/postfix/sender_transport "$BACKUP_DIR/sender_transport.bak"
+    {% for d in new_domains %}
+    {% if d.assigned_ip %}
+    # Find matching transport index for this IP if configured
+    TRANSPORT_TAG="smtp"
+    {% for ip in ips %}
+    {% if ip.ip == d.assigned_ip %}
+    TRANSPORT_TAG="smtp_ip{{ loop.index0 }}"
+    {% endif %}
+    {% endfor %}
+    sed -i "\|^@{{ d.domain }}|d" /etc/postfix/sender_transport 2>/dev/null || true
+    echo "@{{ d.domain }} ${TRANSPORT_TAG}:" >> /etc/postfix/sender_transport
+    {% endif %}
+    {% endfor %}
+    postmap /etc/postfix/sender_transport 2>/dev/null || true
+fi
+
+# ------------------------------------------------------------------------------
+# 4. Optional Let's Encrypt SSL SNI for New Domains
+# ------------------------------------------------------------------------------
+{% if not (server_defaults and server_defaults.skip_ssl) %}
+if command -v certbot &>/dev/null; then
+    echo "[INFO] Requesting Let's Encrypt SSL certificates for new domains..."
+    {% for d in new_domains %}
+    if [ -d "/var/www/html" ]; then
+        certbot certonly --webroot -w /var/www/html --non-interactive --agree-tos --register-unsafely-without-email -d "{{ d.domain }}" 2>/dev/null || true
+        if [ -d "/etc/letsencrypt/live/{{ d.domain }}" ] && [ -f /etc/postfix/tls_server_sni.map ]; then
+            sed -i "\|^{{ d.domain }}|d" /etc/postfix/tls_server_sni.map 2>/dev/null || true
+            echo "{{ d.domain }} /etc/letsencrypt/live/{{ d.domain }}/privkey.pem /etc/letsencrypt/live/{{ d.domain }}/fullchain.pem" >> /etc/postfix/tls_server_sni.map
+            postmap -F /etc/postfix/tls_server_sni.map 2>/dev/null || true
+        fi
+    fi
+    {% endfor %}
+fi
+{% endif %}
+
+# ------------------------------------------------------------------------------
+# 5. Reload Services Without Downtime
+# ------------------------------------------------------------------------------
+echo "[INFO] Reloading mail services..."
+systemctl reload postfix 2>/dev/null || systemctl restart postfix 2>/dev/null || true
+systemctl reload dovecot 2>/dev/null || systemctl restart dovecot 2>/dev/null || true
+systemctl reload opendkim 2>/dev/null || systemctl restart opendkim 2>/dev/null || true
+systemctl reload apache2 2>/dev/null || true
+
+echo "[SUCCESS] Incremental domain and user addition finished cleanly without server rebuild!"

@@ -1,0 +1,31 @@
+##
+## Mailbox locations and namespaces
+##
+mail_location = maildir:/var/vmail/%d/%n
+mail_uid = {{ server_defaults.vmail_uid }}
+mail_gid = {{ server_defaults.vmail_gid }}
+first_valid_uid = {{ server_defaults.vmail_uid }}
+last_valid_uid = 4000
+
+namespace inbox {
+  inbox = yes
+  mailbox Drafts {
+    special_use = \Drafts
+    auto = subscribe
+  }
+  mailbox Junk {
+    special_use = \Junk
+    auto = subscribe
+  }
+  mailbox Sent {
+    special_use = \Sent
+    auto = subscribe
+  }
+  mailbox "Sent Messages" {
+    special_use = \Sent
+  }
+  mailbox Trash {
+    special_use = \Trash
+    auto = subscribe
+  }
+}

@@ -1,0 +1,246 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# PHASE 12: TESTING SERVER - APACHE, CERTBOT SINGLE/HELO SSL, SNI & ACL TESTS
+# OS: Ubuntu 24.04 LTS (Noble Numbat)
+# ==============================================================================
+set -euo pipefail
+
+echo "[INFO] === Phase 12: Apache & SSL Setup (Postfix SNI & Readability Tests) ==="
+
+export DEBIAN_FRONTEND=noninteractive
+
+# 1. Install Apache, Certbot and named packages
+echo "[INFO] Installing Apache2, Certbot, Postfix, OpenDKIM, OpenSSL, and ACL..."
+apt-get update -y
+apt-get install -y apache2 postfix opendkim openssl certbot acl
+
+mkdir -p /var/www/html
+mkdir -p /etc/letsencrypt/renewal-hooks/deploy
+
+# Enable and start Apache for webroot challenge verification
+systemctl enable apache2 || true
+systemctl start apache2 || true
+
+# Collect current inventory hostname (from the form values)
+HOSTS=(
+{% set unique_hosts = [] %}
+{% for ip in ips %}
+{% if ip.helo_hostname and ip.helo_hostname not in unique_hosts %}
+{% set _ = unique_hosts.append(ip.helo_hostname) %}
+  "{{ ip.helo_hostname }}"
+{% endif %}
+{% endfor %}
+{% if server_defaults.default_hostname and server_defaults.default_hostname not in unique_hosts %}
+  "{{ server_defaults.default_hostname }}"
+{% endif %}
+)
+
+echo "[INFO] HELO hostname to provision SSL certificate for:"
+for h in "${HOSTS[@]}"; do
+  echo "  - $h"
+done
+
+# 2. Get/confirm certificates via Let's Encrypt webroot loop
+SUCCESS=""
+FAIL=""
+for host in "${HOSTS[@]}"; do
+    echo ">>> Requesting certificate for $host ..."
+    if certbot certonly --webroot -w /var/www/html -d "$host" --non-interactive --agree-tos -m "no-reply@$host" 2>/dev/null; then
+        echo ">>> SUCCESS: $host"
+        SUCCESS="$SUCCESS $host"
+    else
+        echo ">>> FAIL: $host"
+        FAIL="$FAIL $host"
+        echo "[WARN] Retrying single-host certbot command for $host..."
+        if certbot certonly --webroot -w /var/www/html -d "$host" --non-interactive --agree-tos -m "no-reply@$host" 2>/dev/null; then
+            echo ">>> SUCCESS on retry: $host"
+            SUCCESS="$SUCCESS $host"
+        else
+            echo "[WARN] Let's Encrypt verification failed for $host (DNS might not be propagated yet). Generating fallback certificate..."
+            mkdir -p "/etc/letsencrypt/live/$host"
+            if [ ! -f "/etc/letsencrypt/live/$host/fullchain.pem" ]; then
+                openssl req -x509 -nodes -days 365 -newkey rsa:2048 \
+                    -keyout "/etc/letsencrypt/live/$host/privkey.pem" \
+                    -out "/etc/letsencrypt/live/$host/fullchain.pem" \
+                    -subj "/CN=$host" 2>/dev/null || true
+            fi
+        fi
+    fi
+done
+
+echo "================= SUMMARY ================="
+echo "Successful certificates: $SUCCESS"
+echo "Failed certificates: $FAIL"
+echo "==========================================="
+
+# 3. Directory traversal permissions and file ACLs for postfix
+apply_letsencrypt_acls() {
+  echo "[INFO] Configuring Let's Encrypt directory traversal permissions and file ACLs for postfix..."
+  # Directories
+  setfacl -m g:postfix:rx /etc/letsencrypt /etc/letsencrypt/live /etc/letsencrypt/archive 2>/dev/null || true
+  for h in "${HOSTS[@]}"; do
+    [ -d "/etc/letsencrypt/live/$h" ] && setfacl -m g:postfix:rx "/etc/letsencrypt/live/$h" 2>/dev/null || true
+    [ -d "/etc/letsencrypt/archive/$h" ] && setfacl -m g:postfix:rx "/etc/letsencrypt/archive/$h" 2>/dev/null || true
+    
+    # Direct ACLs on live files (exact paths used by Postfix test-r commands)
+    [ -e "/etc/letsencrypt/live/$h/privkey.pem" ] && setfacl -m g:postfix:r "/etc/letsencrypt/live/$h/privkey.pem" 2>/dev/null || true
+    [ -e "/etc/letsencrypt/live/$h/fullchain.pem" ] && setfacl -m g:postfix:r "/etc/letsencrypt/live/$h/fullchain.pem" 2>/dev/null || true
+    [ -e "/etc/letsencrypt/live/$h/postfix.pem" ] && setfacl -m g:postfix:r "/etc/letsencrypt/live/$h/postfix.pem" 2>/dev/null || true
+    [ -e "/etc/letsencrypt/live/$h/cert.pem" ] && setfacl -m g:postfix:r "/etc/letsencrypt/live/$h/cert.pem" 2>/dev/null || true
+    [ -e "/etc/letsencrypt/live/$h/chain.pem" ] && setfacl -m g:postfix:r "/etc/letsencrypt/live/$h/chain.pem" 2>/dev/null || true
+  done
+  for d in /etc/letsencrypt/live/* /etc/letsencrypt/archive/*; do
+    [ -d "$d" ] && setfacl -m g:postfix:rx "$d" 2>/dev/null || true
+  done
+
+  # Real files in archive (live paths are symlinks)
+  find /etc/letsencrypt/archive -type f \( -name 'privkey*.pem' -o -name 'fullchain*.pem' -o -name 'cert*.pem' -o -name 'chain*.pem' \) -exec setfacl -m g:postfix:r {} \; 2>/dev/null || true
+  find /etc/letsencrypt/archive -type f \( -name 'fullchain*.pem' -o -name 'cert*.pem' -o -name 'chain*.pem' \) -exec chmod 0644 {} \; 2>/dev/null || true
+  find /etc/letsencrypt/archive -type f -name 'privkey*.pem' -exec chmod 0640 {} \; 2>/dev/null || true
+
+  # All live PEM files
+  find /etc/letsencrypt/live -type f -name '*.pem' -exec setfacl -m g:postfix:r {} \; 2>/dev/null || true
+}
+
+apply_letsencrypt_acls
+
+# 4. Build per-hostname postfix.pem (key first, then full chain)
+echo "[INFO] Generating combined postfix.pem for host..."
+for h in "${HOSTS[@]}"; do
+    d="/etc/letsencrypt/live/$h"
+    if [[ -r "$d/privkey.pem" && -r "$d/fullchain.pem" ]]; then
+        sh -c "cat '$d/privkey.pem' '$d/fullchain.pem' > '$d/postfix.pem'"
+        chmod 0640 "$d/postfix.pem"
+        setfacl -m g:postfix:r "$d/postfix.pem" 2>/dev/null || true
+    else
+        echo "WARN: missing privkey/fullchain for $h" >&2
+    fi
+done
+
+# 5. SNI map -> path to postfix.pem
+echo "[INFO] Creating /etc/postfix/tls_server_sni.map..."
+cat > /etc/postfix/tls_server_sni.map <<'EOF'
+{% for ip in ips %}
+{{ ip.helo_hostname }} /etc/letsencrypt/live/{{ ip.helo_hostname }}/postfix.pem
+{% endfor %}
+EOF
+
+postmap /etc/postfix/tls_server_sni.map
+chmod 0644 /etc/postfix/tls_server_sni.map /etc/postfix/tls_server_sni.map.db 2>/dev/null || true
+
+# 6. Update /etc/postfix/main.cf (change only named TLS lines)
+echo "[INFO] Updating /etc/postfix/main.cf TLS settings..."
+PRIMARY_HOST="{{ server_defaults.default_hostname or (ips[0].helo_hostname if ips else 'mail.local') }}"
+postconf -e "smtpd_tls_cert_file = /etc/letsencrypt/live/$PRIMARY_HOST/fullchain.pem"
+postconf -e "smtpd_tls_key_file = /etc/letsencrypt/live/$PRIMARY_HOST/privkey.pem"
+postconf -e "tls_server_sni_maps = texthash:/etc/postfix/tls_server_sni.map"
+postconf -e "smtpd_use_tls = yes"
+
+# Re-build map & restart Postfix
+postmap /etc/postfix/tls_server_sni.map 2>/dev/null || true
+systemctl restart postfix || true
+
+# 7. Renewal hooks (keep perms + rebuild postfix.pem automatically)
+echo "[INFO] Installing Certbot deploy hooks..."
+cat > /etc/letsencrypt/renewal-hooks/deploy/10-postfix-perms <<'EOF'
+#!/bin/sh
+set -e
+setfacl -m g:postfix:rx /etc/letsencrypt /etc/letsencrypt/live /etc/letsencrypt/archive
+for d in /etc/letsencrypt/live/* /etc/letsencrypt/archive/*; do
+  [ -d "$d" ] && setfacl -m g:postfix:rx "$d" 2>/dev/null || true
+done
+find /etc/letsencrypt/archive -type f \( -name 'privkey*.pem' -o -name 'fullchain*.pem' -o -name 'cert*.pem' -o -name 'chain*.pem' \) -exec setfacl -m g:postfix:r {} \; 2>/dev/null || true
+find /etc/letsencrypt/archive -type f \( -name 'fullchain*.pem' -o -name 'cert*.pem' -o -name 'chain*.pem' \) -exec chmod 0644 {} \; 2>/dev/null || true
+find /etc/letsencrypt/archive -type f -name 'privkey*.pem' -exec chmod 0640 {} \; 2>/dev/null || true
+systemctl reload postfix || systemctl restart postfix
+systemctl reload apache2 || true
+EOF
+chmod +x /etc/letsencrypt/renewal-hooks/deploy/10-postfix-perms
+
+cat > /etc/letsencrypt/renewal-hooks/deploy/20-postfix-sni-pems <<'EOF'
+#!/bin/sh
+set -e
+for d in /etc/letsencrypt/live/*; do
+  [ -d "$d" ] || continue
+  [ -r "$d/privkey.pem" ] && [ -r "$d/fullchain.pem" ] || continue
+  cat "$d/privkey.pem" "$d/fullchain.pem" > "$d/postfix.pem"
+  chmod 0640 "$d/postfix.pem"
+  setfacl -m g:postfix:r "$d/postfix.pem" || true
+done
+[ -f /etc/postfix/tls_server_sni.map ] && postmap /etc/postfix/tls_server_sni.map || true
+systemctl reload postfix || systemctl restart postfix
+EOF
+chmod +x /etc/letsencrypt/renewal-hooks/deploy/20-postfix-sni-pems
+
+# 8. Reload / Restart installed services only
+echo "[INFO] Restarting Postfix, OpenDKIM, and Apache2..."
+systemctl restart postfix apache2 opendkim 2>/dev/null || true
+
+# 9. Quick readability tests & fix if needed
+echo "[INFO] Running certificate readability tests for postfix user..."
+READ_FAILED=0
+for h in "${HOSTS[@]}"; do
+    h_dir="/etc/letsencrypt/live/$h"
+    priv_ok="NO"
+    full_ok="NO"
+    sudo -u postfix test -r "$h_dir/privkey.pem" && priv_ok="OK" || priv_ok="NO"
+    sudo -u postfix test -r "$h_dir/fullchain.pem" && full_ok="OK" || full_ok="NO"
+    echo "sudo -u postfix test -r $h_dir/privkey.pem: $priv_ok"
+    echo "sudo -u postfix test -r $h_dir/fullchain.pem: $full_ok"
+    if [ "$priv_ok" != "OK" ] || [ "$full_ok" != "OK" ]; then
+        READ_FAILED=1
+    fi
+done
+
+if [ $READ_FAILED -ne 0 ]; then
+    echo "[WARN] Readability test returned NO. Applying setfacl fix and restarting services..."
+    apply_letsencrypt_acls
+    systemctl restart postfix apache2 opendkim 2>/dev/null || true
+
+    echo "[INFO] Re-running readability tests after fix..."
+    READ_FAILED=0
+    for h in "${HOSTS[@]}"; do
+        h_dir="/etc/letsencrypt/live/$h"
+        priv_ok="NO"
+        full_ok="NO"
+        sudo -u postfix test -r "$h_dir/privkey.pem" && priv_ok="OK" || priv_ok="NO"
+        sudo -u postfix test -r "$h_dir/fullchain.pem" && full_ok="OK" || full_ok="NO"
+        echo "sudo -u postfix test -r $h_dir/privkey.pem: $priv_ok"
+        echo "sudo -u postfix test -r $h_dir/fullchain.pem: $full_ok"
+        if [ "$priv_ok" != "OK" ] || [ "$full_ok" != "OK" ]; then
+            READ_FAILED=1
+        fi
+    done
+
+    if [ $READ_FAILED -ne 0 ]; then
+        echo "[ERROR] Certificate permissions failed. Both tests must print OK."
+        echo "=== DIAGNOSTICS: getfacl output ==="
+        getfacl /etc/letsencrypt 2>/dev/null || true
+        getfacl /etc/letsencrypt/live 2>/dev/null || true
+        for h in "${HOSTS[@]}"; do
+            getfacl "/etc/letsencrypt/live/$h" 2>/dev/null || true
+            getfacl "/etc/letsencrypt/live/$h/privkey.pem" 2>/dev/null || true
+            getfacl "/etc/letsencrypt/live/$h/fullchain.pem" 2>/dev/null || true
+            ls -la "/etc/letsencrypt/live/$h" 2>/dev/null || true
+        done
+        exit 1
+    fi
+else
+    echo "[SUCCESS] Certificate readability tests passed with OK."
+fi
+
+# 10. OpenSSL & Postfix SNI diagnostic verification (non-fatal)
+echo "[INFO] Running OpenSSL certificate and SNI diagnostic checks..."
+for host in "${HOSTS[@]}"; do
+    echo "--- Diagnostics for HELO hostname: $host ---"
+    sudo -u postfix openssl pkey -in "/etc/letsencrypt/live/$host/postfix.pem" -noout -check || true
+    sudo -u postfix openssl x509 -in "/etc/letsencrypt/live/$host/postfix.pem" -noout -subject -issuer || true
+    openssl s_client -starttls smtp -connect "$host:587" -servername "$host" </dev/null || true
+    openssl s_client -connect "$host:465" -servername "$host" </dev/null || true
+    openssl s_client -connect "$host:993" -servername "$host" </dev/null || true
+    postmap -q "$host" texthash:/etc/postfix/tls_server_sni.map || true
+done
+
+echo "=================================================================="
+echo "  [SUCCESS] PHASE 12: APACHE & SSL SNI SETUP COMPLETED"
+echo "=================================================================="

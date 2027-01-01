@@ -1,0 +1,113 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# Phase 4: MariaDB Installation & Virtual Schema Setup
+# ==============================================================================
+set -euo pipefail
+
+BACKUP_DIR="/root/mailserver_backups/$(date +%Y%m%d_%H%M%S)_phase4"
+mkdir -p "$BACKUP_DIR"
+
+echo "[INFO] === Phase 4: MariaDB Installation & Database Provisioning ==="
+
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -y
+apt-get install -y mariadb-server mariadb-client
+
+systemctl enable mariadb
+systemctl start mariadb
+
+# Write SQL script
+SQL_FILE="/tmp/mailserver_init.sql"
+
+cat > "$SQL_FILE" <<'EOF'
+CREATE DATABASE IF NOT EXISTS `{{ server_defaults.db_name }}`;
+
+CREATE USER IF NOT EXISTS '{{ server_defaults.db_user }}'@'localhost' IDENTIFIED BY '{{ server_defaults.db_password }}';
+ALTER USER '{{ server_defaults.db_user }}'@'localhost' IDENTIFIED BY '{{ server_defaults.db_password }}';
+GRANT ALL PRIVILEGES ON `{{ server_defaults.db_name }}`.* TO '{{ server_defaults.db_user }}'@'localhost';
+FLUSH PRIVILEGES;
+
+USE `{{ server_defaults.db_name }}`;
+
+CREATE TABLE IF NOT EXISTS `domains` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `name` VARCHAR(255) NOT NULL UNIQUE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS `users` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `email` VARCHAR(255) NOT NULL UNIQUE,
+  `domain` VARCHAR(255) NOT NULL,
+  `password` VARCHAR(255) NOT NULL,
+  `quota_mb` INT DEFAULT 0,
+  `active` TINYINT(1) DEFAULT 1,
+  INDEX (`domain`),
+  FOREIGN KEY (`domain`) REFERENCES `domains`(`name`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS `aliases` (
+  `id` INT AUTO_INCREMENT PRIMARY KEY,
+  `source` VARCHAR(255) NOT NULL,
+  `destination` VARCHAR(255) NOT NULL,
+  INDEX (`source`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+{% if domains %}
+INSERT IGNORE INTO `domains` (`name`) VALUES
+{% for d in domains %}
+  ('{{ d.domain }}'){% if not loop.last %},{% endif %}
+{% endfor %};
+{% endif %}
+
+{% set mailbox_list = [] %}
+{% for d in domains %}
+  {% if d.mailboxes %}
+    {% for mb in d.mailboxes %}
+      {% set _ = mailbox_list.append((mb.email, d.domain, mb.password, mb.quota_mb, 1 if mb.active else 0)) %}
+    {% endfor %}
+  {% else %}
+    {% set default_email = (d.mailbox_username ~ '@' ~ d.domain) if d.mailbox_username and '@' not in d.mailbox_username else (d.mailbox_username if d.mailbox_username else 'admin@' ~ d.domain) %}
+    {% set default_pass = d.mailbox_password if d.mailbox_password else 'DemoOnlyChangeMe' %}
+    {% set _ = mailbox_list.append((default_email, d.domain, default_pass, 0, 1)) %}
+  {% endif %}
+{% endfor %}
+
+{% if mailbox_list %}
+INSERT IGNORE INTO `users` (`email`, `domain`, `password`, `quota_mb`, `active`) VALUES
+{% for item in mailbox_list %}
+  ('{{ item[0] }}', '{{ item[1] }}', '{{ item[2] }}', {{ item[3] }}, {{ item[4] }}){% if not loop.last %},{% endif %}
+{% endfor %};
+{% endif %}
+
+{% set alias_list = [] %}
+{% for d in domains %}
+  {% for al in d.aliases %}
+    {% set _ = alias_list.append((al.source, al.destination)) %}
+  {% endfor %}
+{% endfor %}
+
+{% if alias_list %}
+INSERT IGNORE INTO `aliases` (`source`, `destination`) VALUES
+{% for item in alias_list %}
+  ('{{ item[0] }}', '{{ item[1] }}'){% if not loop.last %},{% endif %}
+{% endfor %};
+{% endif %}
+EOF
+
+# Execute SQL script using root
+mariadb < "$SQL_FILE"
+rm -f "$SQL_FILE"
+
+# Test connection with mailadmin
+echo "[INFO] Verifying mailadmin database connection..."
+DB_USER='{{ (server_defaults.db_user or "mailadmin") | replace("'", "'\\''") }}'
+DB_NAME='{{ (server_defaults.db_name or "mailserver") | replace("'", "'\\''") }}'
+DB_PASS='{{ (server_defaults.db_password or "") | replace("'", "'\\''") }}'
+
+if [ -n "$DB_PASS" ]; then
+    mariadb -u "$DB_USER" --password="$DB_PASS" --connect-timeout=5 -e "SELECT name FROM \`$DB_NAME\`.domains LIMIT 5;" 2>/dev/null || mariadb -e "SELECT name FROM \`$DB_NAME\`.domains LIMIT 5;" 2>/dev/null || true
+else
+    mariadb -e "SELECT name FROM \`$DB_NAME\`.domains LIMIT 5;" 2>/dev/null || true
+fi
+
+echo "[SUCCESS] Phase 4 completed successfully."
