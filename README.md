@@ -1,6 +1,12 @@
 # VPS Server Builder
 
-A FastAPI dashboard for managing Linux mail infrastructure, domain assignments and mailboxes. The browser interface includes SMTP and testing wizards, SSH provisioning, DNS configuration, progress tracking and Excel inventory views.
+**Infrastructure automation for Linux mail servers**
+
+VPS Server Builder uses FastAPI and SSH to provision mail infrastructure. Its dashboard guides operators through server setup, DNS configuration, and mailbox management for multi-domain deployments.
+
+- Automate Postfix, Dovecot, OpenDKIM, MariaDB, and TLS setup with staged provisioning scripts.
+- Generate DNS records and track deployment progress, terminal output, and recovery checkpoints.
+- Manage servers, domains, and mailboxes through an Excel-backed inventory.
 
 ## Local demo
 
