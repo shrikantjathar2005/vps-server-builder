@@ -2,11 +2,19 @@
 
 **Infrastructure automation for Linux mail servers**
 
+[![View Application](https://img.shields.io/badge/View%20Application-2563eb?style=for-the-badge)](#application-preview)
+
 VPS Server Builder uses FastAPI and SSH to provision mail infrastructure. Its dashboard guides operators through server setup, DNS configuration, and mailbox management for multi-domain deployments.
 
 - Automate Postfix, Dovecot, OpenDKIM, MariaDB, and TLS setup with staged provisioning scripts.
 - Generate DNS records and track deployment progress, terminal output, and recovery checkpoints.
 - Manage servers, domains, and mailboxes through an Excel-backed inventory.
+
+## Application preview
+
+The dashboard below uses the sample inventory included in this repository. [Run the app locally](#local-demo) to try the interactive version.
+
+![VPS Server Builder dashboard showing sample server, domain, and mailbox counts](docs/dashboard.png)
 
 ## Local demo
 
